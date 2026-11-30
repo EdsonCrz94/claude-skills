@@ -1,6 +1,6 @@
 ---
 name: power-apps-sharepoint
-description: Use when designing, building, reviewing or fixing Power Apps canvas apps, Power Fx formulas, or SharePoint / Microsoft Lists data models (lists, columns, indexes, REST provisioning, delegation), including the mandatory admin configuration module for system parameters.
+description: Use when designing, building, reviewing or fixing Power Apps canvas apps, Power Fx formulas, or SharePoint / Microsoft Lists data models (lists, columns, indexes, REST provisioning, delegation), including the mandatory admin configuration module for system parameters and Power BI reports built on those lists and embedded in an app screen.
 ---
 
 # Power Apps + SharePoint (Microsoft Lists) conventions
@@ -512,7 +512,125 @@ To test delegation for real, look up a record known to sit beyond the row limit.
 
 ---
 
-## 9. Definition of done (checklist)
+## 9. Power BI reports inside the app
+
+Dashboards and trend analysis do not belong in Power Fx: aggregations over SharePoint do not delegate (§7). Build them as a Power BI report on the same lists and show it inside a canvas screen.
+
+### 9.1 Workflow
+
+1. **Inspect the live data first** (REST `GET` on each list): real internal names, Choice values as returned, nulls, row counts. Write down the business rules the report must apply (excluded test rows, voided records, time zone).
+2. **Mock-up before building.** A static HTML page at the report's canvas size (1280 × 720, 16:9), using only native Power BI visuals, the brand palette and sample data, with each visual labeled with its Power BI visual type and measure. Get it approved.
+3. **Model in Desktop, once.** Create the queries, publish to the workspace with a blank report page, then stop using Desktop for this report.
+4. **Everything else in the service.** Open the semantic model in edit mode and the report in edit mode in the browser:
+   - The **TMDL view** applies many model changes in one script: measures, calculated columns, format strings, sort-by columns, hidden columns, data categories, date table.
+   - The **DAX query view** verifies the result (`INFO.MEASURES()` errors, row counts, key values) and is discarded on close.
+   - Visuals are placed with exact pixel positions in *Format › General › Properties › Size and position*.
+5. **Never republish the `.pbix` from Desktop after editing in the service.** It overwrites the model and deletes every measure, column and property created on the web. Later query (M) changes are made in the service's TMDL view too.
+6. **Reconcile every number with the source** (REST counts and averages) before accepting each build step.
+
+When an automation agent does the clicking, split the build into small rounds (model; theme and page skeleton; one or two pages per round; app screen). Each round ends with a report of what was built, its positions, and the values read from the visuals.
+
+### 9.2 Querying SharePoint lists from Power BI
+
+Read lists through the REST API rather than the SharePoint list connector. Dates arrive in exact UTC, Choice values arrive as plain text, and only the needed columns travel:
+
+```
+// pSite (text parameter): <SiteUrl>
+// fnSPList(List, Fields)
+(List as text, Fields as text) as table =>
+let
+    ReadPage = (FromID as number) as list =>
+        Json.Document(Web.Contents(pSite, [
+            RelativePath = "_api/web/lists/getbytitle('" & List & "')/items",
+            Query = [#"$select" = Fields, #"$filter" = "ID gt " & Number.ToText(FromID),
+                     #"$orderby" = "ID", #"$top" = "5000"],
+            Headers = [Accept = "application/json;odata=nometadata"]
+        ]))[value],
+    Pages = List.Generate(() => ReadPage(0), each List.Count(_) > 0,
+        each if List.Count(_) < 5000 then {} else ReadPage(List.Last(_)[ID])),
+    Result = Table.FromRecords(List.Combine(Pages), Text.Split(Fields, ","), MissingField.UseNull)
+in
+    Result
+```
+
+- **Static base URL.** Keep the base URL in a parameter and the variable part in `RelativePath` / `Query`. Otherwise the service refuses scheduled refresh for a dynamic data source.
+- **Paging by ID.** Paging with `ID gt <last ID>` avoids the 5,000-item threshold, because `ID` is always indexed.
+- **Credentials.** In the service, use Web → OAuth2 → Organizational and tick *Skip test connection*: the test fails against SharePoint, but the refresh works.
+- **Rules in Power Query.** Apply business rules in the queries: filter test and voided rows, convert UTC to local time, join catalogs, and derive states such as "next record that points to this one" through a self-join on the parent key.
+- **Key names.** Give key columns distinct names per table (`<Entity>ID` in facts, no bare `ID` in catalogs), so relationship autodetection creates only the intended relationships.
+
+### 9.3 Embedding the report in a screen
+
+Use the **Power BI tile** control. Leave its Workspace / Dashboard / Tile pickers empty and drive it with the URL:
+
+```
+pbi<Module>Dash.AllowNewAPI         = true
+pbi<Module>Dash.PowerBIInteractions = true
+pbi<Module>Dash.LoadPowerBIContent  = App.ActiveScreen = scr_<module>_dash
+pbi<Module>Dash.TileUrl             = <ReportUrl> & "&pageName=" & locDashPage
+```
+
+**Page tabs owned by the app.** Each report page has an internal `pageName` (the last segment of the page URL in the service). Each tab is a button in the app:
+
+```
+// btn<Module>DashTab<Page>.OnSelect
+UpdateContext({locDashPage: "<pageName>"})
+// btn<Module>DashTab<Page>.Fill
+If(locDashPage = "<pageName>", nfTheme.TextMain, nfTheme.BgCard)
+// scr_<module>_dash.OnVisible (append)
+If(IsBlank(locDashPage), UpdateContext({locDashPage: "<startPageName>"}))
+```
+
+**Two kinds of report URL:**
+
+| | Secure embed | Public link ("Publish to web") |
+|---|---|---|
+| `<ReportUrl>` | `https://app.powerbi.com/reportEmbed?reportId=<ReportId>&groupId=<WorkspaceId>&autoAuth=true&ctid=<TenantId>` | `https://app.powerbi.com/view?r=<EmbedKey>` |
+| Who can see it | Users the report is shared with, licensed for the workspace | Anyone who has the URL, with no account |
+| Row-level security | Works | Not applied |
+| `pageName` from the app | Works | Works (verified 2026) |
+| Hide Power BI page bar and filter pane | `&navContentPaneEnabled=false&filterPaneEnabled=false` | Not possible by URL; see below |
+| In Studio | The tile shows "Sign in"; the button does not respond in the designer, so sign in from preview | No sign-in |
+| Data freshness | At refresh | Refresh plus up to about 1 hour of public-link cache |
+
+**Hiding the public link's bottom bar.** Put a rectangle **after the tile in the tree** (so it sits on top), filled with the screen background color, as wide as the tile, and covering the bar plus a few pixels. It hides the page arrows, share, and zoom controls and blocks clicks there. Set the tile's border to 0.
+
+```
+rec<Module>DashPbiMask.X      = pbi<Module>Dash.X
+rec<Module>DashPbiMask.Y      = pbi<Module>Dash.Y + pbi<Module>Dash.Height - <barHeight + margin>
+rec<Module>DashPbiMask.Width  = pbi<Module>Dash.Width
+rec<Module>DashPbiMask.Height = <barHeight + margin>
+rec<Module>DashPbiMask.Fill   = nfTheme.BgApp
+```
+
+- **Measuring the bar.** Measure the bar in preview, in app pixels. In one case it was about 59 px for a 1122 × 640 tile at 0.89 screen scale.
+- **Scale.** The bar has a fixed height in screen pixels while the app scales, so check the result on small and large monitors.
+- **Not security.** The mask only removes convenience: the link itself stays public.
+
+**Choosing.** A public link is a business decision about the data, never a technical default. Record who approved it. If the embed key is regenerated or deleted, the screen goes blank until `TileUrl` gets the new key.
+
+### 9.4 Power BI service traps
+
+- **Relative date slicers.** "Last N weeks (calendar)" excludes the current week. Use "Last N weeks", which includes today.
+- **Button slicer.** It has no relative-date mode; use the classic slicer for the period.
+- **KPI visual.** It shows the value of the last point on its trend axis, not the filtered period. For period totals, use a card with a reference label (for example, delta versus the previous week).
+- **Bar charts.** Each category needs at least 20 px. Categories that do not fit hide behind a scrollbar and look like missing data. Reduce the title spacing, and confirm that every category is visible.
+- **Formats.** In date formats, `mm` means minutes and `MM` means months. Per-visual date formatting is not available in the service's table visual; set the format on the model column.
+- **Colors.** Category colors and conditional-format rules can only be set for categories that currently have data. To format an empty page, move the visual temporarily to a page with data.
+- **Conditional color.** Use *fx → Field value* with a measure that returns a hex string.
+- **Shapes.** The minimum width of a shape is 12 px.
+- **Week labels.** Labels that cross years (`S01·27`) need a sort-by column such as `YYYYWW`, so each label maps to exactly one sort value.
+
+### 9.5 Power Apps traps with the Power BI tile
+
+- **Accessibility.** The tile and classic buttons have no `AccessibleLabel`. Add a label before the tile if the report has no title.
+- **Mobile.** The Power Apps mobile player does not render the embedded report. Treat the dashboard screen as desktop or browser only.
+- **Consent.** The first time a user opens the published app, the new Power BI connection can trigger a consent prompt.
+- **Preview.** A preview started directly on the screen skips its `OnVisible`. Enter through the app's navigation to test the page logic.
+
+---
+
+## 10. Definition of done (checklist)
 
 Before delivering any app change, list schema, or formula, confirm:
 
@@ -526,4 +644,5 @@ Before delivering any app change, list schema, or formula, confirm:
 - [ ] The app has a configuration module (§6). No business parameter (interval, threshold, limit, recipient, switch) is a literal in a formula or flow; formulas read `nfCfg`, flows read `<AppCode>_Cfg_Settings` at run time.
 - [ ] Admin screens are gated by `CanManageSettings`, and only administrators have Edit on the settings, security and catalog lists.
 - [ ] App Checker → Formulas shows no delegation warnings, or each one is reported in the §7.4 format.
+- [ ] Dashboards are Power BI reports on the same lists, embedded with the Power BI tile (§9). The report numbers reconcile with the source, the `.pbix` is not republished after web edits, and a public link exists only with a recorded business approval.
 - [ ] No real URLs, tenant names, user names or business data appear in shared artifacts; placeholders are used instead.
